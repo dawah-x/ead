@@ -11,7 +11,7 @@
   <main class="game-shell">
     <header class="topbar">
       <a class="brand" href="#" aria-label="No Mercy home"><span class="brand-mark">UNO</span><span class="brand-copy"><b>NO MERCY</b><small>কার্ড নাইট</small></span></a>
-      <div class="top-actions"><span class="round-pill"><i></i> লোকাল গেম</span><button class="icon-button" id="rulesBtn" aria-label="নিয়ম দেখুন">?</button><button class="icon-button" id="soundBtn" aria-label="সাউন্ড টগল" aria-pressed="false">♪</button></div>
+      <div class="top-actions"><span class="round-pill" id="roomStatus"><i></i> অফলাইন গেম</span><button class="icon-button online-button" id="onlineBtn" aria-label="বন্ধুর সঙ্গে অনলাইনে খেলুন">👥</button><button class="icon-button" id="rulesBtn" aria-label="নিয়ম দেখুন">?</button><button class="icon-button" id="soundBtn" aria-label="সাউন্ড টগল" aria-pressed="false">♪</button></div>
     </header>
 
     <section class="table-wrap" aria-label="গেম টেবিল">
@@ -38,7 +38,7 @@
     </section>
 
     <section class="hand-panel"><div class="hand-heading"><span>তোমার হাত <b id="handCount">৭</b></span><span class="hand-hint" id="handHint">কার্ডে চাপ দিয়ে খেলো</span></div><div class="hand-scroll" id="playerHand" aria-label="তোমার কার্ড"></div></section>
-    <footer class="footer-note"><span>একজন খেলোয়াড় · ৩ জন প্রতিদ্বন্দ্বী</span><span><b>২৫+</b> কার্ড হলে বাদ</span><button id="newGameBtn">নতুন গেম ↻</button></footer>
+    <footer class="footer-note"><span id="gameModeText">একজন খেলোয়াড় · ৩ জন প্রতিদ্বন্দ্বী</span><span><b>২৫+</b> কার্ড হলে বাদ</span><button id="newGameBtn">নতুন গেম ↻</button></footer>
   </main>
 
   <div class="overlay" id="modal" hidden><div class="modal-card" role="dialog" aria-modal="true"><button class="modal-close" id="modalClose" aria-label="বন্ধ করুন">×</button><div id="modalContent"></div></div></div>

@@ -17,7 +17,7 @@
     status: $('statusText'), sub: $('subStatus'), count: $('handCount'), playerCount: $('playerCardCount'), deckCount: $('deckCount'),
     toast: $('challengeToast'), modal: $('modal'), content: $('modalContent'), message: $('liveMessage'), turn: $('turnText'),
     direction: document.querySelector('.direction'), indicator: $('turnIndicator'), youTurn: $('youTurn'), hint: $('handHint'),
-    unoBtn: $('unoBtn'), sortBtn: $('sortBtn'), modalClose: $('modalClose')
+    unoBtn: $('unoBtn'), sortBtn: $('sortBtn'), modalClose: $('modalClose'), roomStatus: $('roomStatus'), gameMode: $('gameModeText')
   };
   let botTimer = 0;
   let toastTimer = 0;
@@ -26,6 +26,9 @@
   let audioContext = null;
   let modalLocked = false;
   let opponentRenderSignature = null;
+  let onlineSession = null;
+  let onlineActionPending = false;
+  let onlineReconnectNoticeShown = false;
   const deviceInfo = window.navigator || {};
   const lowPowerMode = Boolean(deviceInfo.connection?.saveData || (deviceInfo.hardwareConcurrency > 0 && deviceInfo.hardwareConcurrency <= 4) || (deviceInfo.deviceMemory > 0 && deviceInfo.deviceMemory <= 4));
 
@@ -36,24 +39,76 @@
     toastTimer = window.setTimeout(() => el.message.classList.remove('show'), duration);
   }
 
+  function getAudioContext() {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) return null;
+    audioContext ||= new AudioContext();
+    if (audioContext.state === 'suspended') audioContext.resume();
+    return audioContext;
+  }
+
   function beep(frequency = 420, duration = 0.07) {
     if (!soundOn) return;
     try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) return;
-      audioContext ||= new AudioContext();
-      if (audioContext.state === 'suspended') audioContext.resume();
-      const oscillator = audioContext.createOscillator();
-      const gain = audioContext.createGain();
+      const context = getAudioContext();
+      if (!context) return;
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
       oscillator.type = 'triangle';
-      oscillator.frequency.value = frequency;
-      gain.gain.setValueAtTime(0.035, audioContext.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + duration);
+      oscillator.frequency.setValueAtTime(frequency, context.currentTime);
+      oscillator.frequency.exponentialRampToValueAtTime(Math.max(90, frequency * 0.72), context.currentTime + duration);
+      gain.gain.setValueAtTime(0.022, context.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + duration);
       oscillator.connect(gain);
-      gain.connect(audioContext.destination);
+      gain.connect(context.destination);
       oscillator.start();
-      oscillator.stop(audioContext.currentTime + duration);
-    } catch (_) { /* Sound is optional; game play must never depend on it. */ }
+      oscillator.stop(context.currentTime + duration);
+    } catch (_) { /* Audio is optional; game play must never depend on it. */ }
+  }
+
+  function cardSound(kind = 'play', value = '') {
+    if (!soundOn) return;
+    try {
+      const context = getAudioContext();
+      if (!context) return;
+      const now = context.currentTime;
+      const noiseLength = kind === 'draw' ? 0.11 : 0.075;
+      const buffer = context.createBuffer(1, Math.floor(context.sampleRate * noiseLength), context.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let index = 0; index < data.length; index += 1) {
+        const fade = 1 - index / data.length;
+        data[index] = (Math.random() * 2 - 1) * fade * fade;
+      }
+      const noise = context.createBufferSource();
+      const filter = context.createBiquadFilter();
+      const noiseGain = context.createGain();
+      noise.buffer = buffer;
+      filter.type = 'bandpass';
+      filter.frequency.value = kind === 'draw' ? 1250 : 1900;
+      filter.Q.value = 0.7;
+      noiseGain.gain.setValueAtTime(kind === 'draw' ? 0.035 : 0.027, now);
+      noiseGain.gain.exponentialRampToValueAtTime(0.001, now + noiseLength);
+      noise.connect(filter);
+      filter.connect(noiseGain);
+      noiseGain.connect(context.destination);
+      noise.start(now);
+      noise.stop(now + noiseLength);
+
+      if (kind === 'play') {
+        const tone = context.createOscillator();
+        const thump = context.createGain();
+        const action = ['draw2', 'draw4', 'draw6', 'draw10', 'wildreverse4'].includes(value);
+        tone.type = 'sine';
+        tone.frequency.setValueAtTime(action ? 145 : 205, now);
+        tone.frequency.exponentialRampToValueAtTime(action ? 72 : 105, now + 0.095);
+        thump.gain.setValueAtTime(action ? 0.08 : 0.045, now);
+        thump.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+        tone.connect(thump);
+        thump.connect(context.destination);
+        tone.start(now);
+        tone.stop(now + 0.105);
+      }
+    } catch (_) { /* Audio is optional; game play must never depend on it. */ }
   }
 
   function cardText(card) {
@@ -244,16 +299,19 @@
       } else if (deckRect && dealtCount < 6 && rect.width && rect.height) {
         const dx = deckRect.left + deckRect.width / 2 - (rect.left + rect.width / 2);
         const dy = deckRect.top + deckRect.height / 2 - (rect.top + rect.height / 2);
+        const arc = Math.min(52, Math.max(22, Math.abs(dx) * 0.12));
         node.animate([
-          { opacity: 0, transform: `translate(${dx}px, ${dy}px) rotate(0deg)` },
-          { opacity: 1, transform: `translate(0, 0) rotate(${tilt})` }
-        ], { duration: 260, delay: dealtCount * 16, easing: 'cubic-bezier(.18,.72,.22,1)', fill: 'backwards' });
+          { opacity: 0, transform: `translate3d(${dx}px, ${dy}px, 0) rotate(-5deg) rotateX(8deg) scale(.94)` },
+          { opacity: 1, offset: .62, transform: `translate3d(${dx * .42}px, ${dy * .42 - arc}px, 0) rotate(3deg) rotateX(-8deg) scale(1.03)` },
+          { opacity: 1, transform: `translate3d(0, 0, 0) rotate(${tilt}) rotateX(0) scale(1)` }
+        ], { duration: 340, delay: dealtCount * 22, easing: 'cubic-bezier(.2,.75,.2,1)', fill: 'backwards' });
         dealtCount += 1;
       }
     });
   }
 
   function isHumanTurn() {
+    if (onlineSession) return onlineSession.status === 'started' && !onlineActionPending && !engine.winner && engine.phase === 'turn' && engine.current === 0;
     return !engine.winner && engine.phase !== 'over' && engine.current === 0;
   }
 
@@ -300,15 +358,283 @@
       const dy = to.top - from.top;
       const sx = to.width / from.width;
       const sy = to.height / from.height;
-      node.style.transition = 'transform 300ms cubic-bezier(.18,.72,.22,1), opacity 300ms ease';
-      node.style.transform = `translate(${dx}px, ${dy}px) scale(${sx}, ${sy}) rotate(1deg)`;
-      node.style.opacity = '.96';
+      const arc = Math.min(110, Math.max(38, Math.abs(dx) * 0.18));
+      const spin = Math.max(-16, Math.min(16, dx * 0.045));
+      if (typeof node.animate === 'function') {
+        const animation = node.animate([
+          { offset: 0, opacity: 1, transform: 'translate3d(0,0,0) rotate(-4deg) rotateX(0deg) scale(1)' },
+          { offset: .42, opacity: 1, transform: `translate3d(${dx * .42}px, ${dy * .42 - arc}px, 0) rotate(${spin * .6}deg) rotateX(18deg) scale(${1 + (sx - 1) * .42}, ${1 + (sy - 1) * .42})` },
+          { offset: .83, opacity: 1, transform: `translate3d(${dx * .84}px, ${dy * .84 - 7}px, 0) rotate(${spin}deg) rotateX(-5deg) scale(${1 + (sx - 1) * .84}, ${1 + (sy - 1) * .84})` },
+          { offset: .94, opacity: 1, transform: `translate3d(${dx}px, ${dy + 3}px, 0) rotate(${spin + 2}deg) scale(${sx * 1.025}, ${sy * 1.025})` },
+          { offset: 1, opacity: .98, transform: `translate3d(${dx}px, ${dy}px, 0) rotate(1deg) scale(${sx}, ${sy})` }
+        ], { duration: 470, easing: 'cubic-bezier(.2,.72,.24,1)', fill: 'forwards' });
+        animation.onfinish = () => {
+          target.style.visibility = '';
+          node.remove();
+        };
+      } else {
+        target.style.visibility = '';
+        node.remove();
+      }
     }));
     window.setTimeout(() => {
       target.style.visibility = '';
       node.remove();
-    }, 340);
+    }, 560);
     return true;
+  }
+
+  function animateOpeningDeal() {
+    if (lowPowerMode || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || typeof el.deck.animate !== 'function') return;
+    const source = el.deck.getBoundingClientRect();
+    if (!source.width || !source.height) return;
+    [...el.hand.querySelectorAll('.card')].forEach((target, index) => {
+      const destination = target.getBoundingClientRect();
+      if (!destination.width || !destination.height) return;
+      const cardBack = el.deck.cloneNode(true);
+      cardBack.removeAttribute('id');
+      cardBack.className = 'card back-card card-flight opening-card';
+      cardBack.disabled = true;
+      cardBack.tabIndex = -1;
+      cardBack.setAttribute('aria-hidden', 'true');
+      Object.assign(cardBack.style, {
+        position: 'fixed', left: `${source.left}px`, top: `${source.top}px`,
+        width: `${source.width}px`, height: `${source.height}px`, margin: '0',
+        transformOrigin: 'top left', zIndex: '10001', pointerEvents: 'none'
+      });
+      target.style.visibility = 'hidden';
+      document.body.append(cardBack);
+      const dx = destination.left - source.left;
+      const dy = destination.top - source.top;
+      const arc = Math.min(72, 26 + Math.abs(dx) * .13);
+      const animation = cardBack.animate([
+        { offset: 0, opacity: 1, transform: 'translate3d(0,0,0) rotate(-6deg) rotateX(0deg) scale(1)' },
+        { offset: .55, opacity: 1, transform: `translate3d(${dx * .48}px, ${dy * .48 - arc}px, 0) rotate(9deg) rotateX(18deg) scale(1.06)` },
+        { offset: .9, opacity: 1, transform: `translate3d(${dx}px, ${dy + 5}px, 0) rotate(-2deg) rotateX(-6deg) scale(.98)` },
+        { offset: 1, opacity: 1, transform: `translate3d(${dx}px, ${dy}px, 0) rotate(0deg) rotateX(0deg) scale(1)` }
+      ], { duration: 390, delay: index * 48, easing: 'cubic-bezier(.2,.72,.24,1)', fill: 'forwards' });
+      animation.onfinish = () => {
+        target.style.visibility = '';
+        cardBack.remove();
+      };
+      window.setTimeout(() => {
+        target.style.visibility = '';
+        cardBack.remove();
+      }, 470 + index * 48);
+    });
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+  }
+
+  function onlineSeat(localSeat) {
+    return engine.players[localSeat]?.serverId ?? localSeat;
+  }
+
+  function applyOnlineSnapshot(snapshot) {
+    if (!onlineSession || snapshot.roomId !== onlineSession.roomId) return;
+    const previousStatus = onlineSession.status;
+    const previousEvent = onlineSession.eventKey;
+    onlineSession.status = snapshot.status;
+    onlineActionPending = false;
+    const viewer = snapshot.viewerSeat;
+    const localSeat = serverSeat => (serverSeat - viewer + snapshot.players.length) % snapshot.players.length;
+    engine.players = snapshot.players
+      .slice()
+      .sort((a, b) => localSeat(a.id) - localSeat(b.id))
+      .map((player, index) => ({
+        id: index,
+        serverId: player.id,
+        name: player.name,
+        short: player.short,
+        bot: player.bot,
+        eliminated: player.eliminated,
+        hand: player.id === viewer ? player.hand : Array.from({ length: player.handCount }, (_, hiddenIndex) => ({ id: `hidden-${player.id}-${hiddenIndex}`, color: 'hidden', value: 'hidden' }))
+      }));
+    engine.discard = snapshot.discard || [];
+    engine.deck = Array(snapshot.deckCount || 0).fill(null);
+    engine.current = localSeat(snapshot.current);
+    engine.direction = snapshot.direction;
+    engine.pending = snapshot.pending;
+    engine.pendingLast = snapshot.pendingLast;
+    engine.mustPlayCardId = snapshot.mustPlayCardId;
+    engine.phase = snapshot.phase;
+    engine.rouletteColor = snapshot.rouletteColor;
+    engine.unoPending = snapshot.unoPending === null ? null : localSeat(snapshot.unoPending);
+    engine.winner = snapshot.winner === null ? null : localSeat(snapshot.winner);
+    engine.lastEvent = snapshot.lastEvent || { type: 'sync' };
+    engine.outOfGame = [];
+    opponentRenderSignature = null;
+    el.roomStatus.innerHTML = `<i></i> রুম ${escapeHtml(onlineSession.roomId)}`;
+    el.gameMode.textContent = 'বন্ধুর সাথে · ২ জন + ২ বট';
+    $('newGameBtn').disabled = true;
+    render();
+
+    if (snapshot.status === 'waiting') {
+      if (previousStatus !== 'waiting') {
+        showWaitingRoom();
+        showToast('বন্ধুর জন্য রুম তৈরি হয়েছে');
+      }
+      setStatus('বন্ধুর অপেক্ষায়…', `রুম কোড: ${onlineSession.roomId}`);
+      return;
+    }
+    if (snapshot.status === 'started' && previousStatus !== 'started') {
+      hideModal(true);
+      showToast('বন্ধু যোগ দিয়েছে — খেলা শুরু!');
+    }
+    const event = snapshot.lastEvent || {};
+    const eventKey = `${event.type || ''}:${event.playerId ?? ''}:${event.card?.id || ''}:${event.drawn ?? ''}:${snapshot.current}`;
+    if (snapshot.status === 'started' && previousEvent && eventKey !== previousEvent && event.playerId !== undefined && event.playerId !== viewer && event.type !== 'start') {
+      const actor = snapshot.players[event.playerId];
+      if (event.type === 'play') showToast(`${actor?.name || 'প্রতিপক্ষ'} চাল দিয়েছে`);
+      else if (event.type === 'draw' || event.type === 'penalty-draw') showToast(`${actor?.name || 'প্রতিপক্ষ'} কার্ড তুলেছে`);
+      else if (event.type === 'elimination') showToast(`${actor?.name || 'একজন খেলোয়াড়'} বাদ পড়েছে`);
+    }
+    onlineSession.eventKey = eventKey;
+    if (snapshot.status === 'started' && engine.phase === 'roulette-color' && engine.current === 0 && el.modal.hidden) openColorChoice(null, true);
+    if (engine.winner !== null || engine.phase === 'over') showEndGame();
+  }
+
+  function attachOnlineSession(session) {
+    if (onlineSession?.events) onlineSession.events.close();
+    onlineSession = { ...session, events: null, status: null, eventKey: null };
+    try { window.localStorage.setItem('unoNoMercyRoom', JSON.stringify({ roomId: session.roomId, token: session.token, seat: session.seat })); } catch (_) { /* Reconnect is optional. */ }
+    if (!window.EventSource) {
+      showToast('এই ব্রাউজারে অনলাইন রুম চালানো যাচ্ছে না');
+      return;
+    }
+    const events = new window.EventSource(`/api/rooms/${encodeURIComponent(session.roomId)}/events?token=${encodeURIComponent(session.token)}`);
+    onlineSession.events = events;
+    events.onmessage = event => {
+      try { applyOnlineSnapshot(JSON.parse(event.data)); }
+      catch (_) { showToast('রুমের আপডেট পড়া যায়নি'); }
+    };
+    events.onerror = () => {
+      if (!onlineReconnectNoticeShown) {
+        onlineReconnectNoticeShown = true;
+        showToast('সংযোগ বিচ্ছিন্ন — আবার যুক্ত হওয়ার চেষ্টা চলছে', 3500);
+      }
+    };
+    events.onopen = () => { onlineReconnectNoticeShown = false; };
+    el.roomStatus.innerHTML = `<i></i> রুম ${escapeHtml(session.roomId)}`;
+    $('onlineBtn').setAttribute('aria-label', `অনলাইন রুম ${session.roomId} এর অপশন`);
+  }
+
+  async function sendOnlineAction(action, values = {}) {
+    if (!onlineSession || onlineSession.status !== 'started' || onlineActionPending) return false;
+    onlineActionPending = true;
+    render();
+    try {
+      const { soundValue, ...payload } = values;
+      const response = await window.fetch(`/api/rooms/${encodeURIComponent(onlineSession.roomId)}/action`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: onlineSession.token, action, ...payload })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'চালটি দেওয়া যায়নি');
+      if (result.state) applyOnlineSnapshot(result.state);
+      if (action === 'play') cardSound('play', soundValue || '');
+      if (action === 'draw') cardSound('draw');
+      if (action === 'uno') beep(600);
+      return true;
+    } catch (error) {
+      onlineActionPending = false;
+      render();
+      showToast(error.message || 'সার্ভারের সাথে সংযোগ করা যায়নি');
+      return false;
+    }
+  }
+
+  function showWaitingRoom() {
+    showModal(`<div class="room-invite"><span class="room-kicker">PRIVATE ROOM</span><h2>বন্ধুর অপেক্ষায়</h2><p>এই ৬ অক্ষরের কোডটি বন্ধুকে পাঠাও। সে যোগ দিলেই খেলা শুরু হবে—আর সঙ্গে থাকবে ২টি কম্পিউটার বট।</p><div class="invite-code" id="inviteCode">${escapeHtml(onlineSession.roomId)}</div><div class="room-actions"><button class="modal-action" id="copyRoomCode">কোড কপি</button><button class="choice-button" id="leaveRoom">রুম ছাড়ো</button></div><small class="room-secure-note">রুম চালু রাখতে এই ট্যাব খোলা রাখো।</small></div>`);
+    $('copyRoomCode').addEventListener('click', async () => {
+      try {
+        await window.navigator.clipboard.writeText(onlineSession.roomId);
+        showToast('রুম কোড কপি হয়েছে');
+      } catch (_) {
+        showToast(`বন্ধুকে এই কোড দাও: ${onlineSession.roomId}`, 4200);
+      }
+    });
+    $('leaveRoom').addEventListener('click', leaveOnlineRoom);
+  }
+
+  function openOnlineMenu() {
+    if (onlineSession) {
+      showModal(`<div class="room-invite"><span class="room-kicker">ONLINE MATCH</span><h2>রুম ${escapeHtml(onlineSession.roomId)}</h2><p>${onlineSession.status === 'started' ? 'তুমি বন্ধুর সঙ্গে ২টি বটের বিপক্ষে খেলছো।' : 'বন্ধু যোগ দিলেই খেলা শুরু হবে।'}</p><div class="invite-code">${escapeHtml(onlineSession.roomId)}</div><div class="room-actions"><button class="modal-action" id="copyRoomCode">কোড কপি</button><button class="choice-button" id="leaveRoom">রুম ছাড়ো</button></div></div>`);
+      $('copyRoomCode').addEventListener('click', async () => {
+        try { await window.navigator.clipboard.writeText(onlineSession.roomId); showToast('রুম কোড কপি হয়েছে'); }
+        catch (_) { showToast(`বন্ধুকে এই কোড দাও: ${onlineSession.roomId}`, 4200); }
+      });
+      $('leaveRoom').addEventListener('click', leaveOnlineRoom);
+      return;
+    }
+    showModal(`<div class="room-invite"><span class="room-kicker">ONLINE MULTIPLAYER</span><h2>বন্ধুর সাথে খেলো</h2><p>একজন রুম তৈরি করো, বন্ধু কোড দিয়ে যোগ দিক। দুজন মানুষ আর ২টি বট মিলে খেলবে।</p><label class="room-field">তোমার নাম<input id="roomPlayerName" maxlength="18" value="খেলোয়াড়" autocomplete="nickname"></label><button class="modal-action room-create" id="createRoom">নতুন রুম তৈরি করো</button><div class="room-divider"><span>অথবা রুমে যোগ দাও</span></div><label class="room-field">রুম কোড<input id="roomCodeInput" maxlength="6" placeholder="যেমন A1B2C3" autocomplete="off" autocapitalize="characters"></label><button class="choice-button room-join" id="joinRoom">বন্ধুর রুমে যোগ দাও</button><p class="room-error" id="roomError" role="status"></p></div>`);
+    $('createRoom').addEventListener('click', () => createOnlineRoom());
+    $('joinRoom').addEventListener('click', () => joinOnlineRoom());
+    $('roomCodeInput').addEventListener('input', event => { event.target.value = event.target.value.toUpperCase().replace(/[^A-F0-9]/g, '').slice(0, 6); });
+    $('roomCodeInput').addEventListener('keydown', event => { if (event.key === 'Enter') joinOnlineRoom(); });
+  }
+
+  async function createOnlineRoom() {
+    const name = $('roomPlayerName').value.trim();
+    const button = $('createRoom');
+    button.disabled = true;
+    button.textContent = 'রুম তৈরি হচ্ছে…';
+    try {
+      const response = await window.fetch('/api/rooms', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'রুম তৈরি করা যায়নি');
+      hideModal(true);
+      attachOnlineSession(result);
+    } catch (error) {
+      $('roomError').textContent = error.message || 'অনলাইন সার্ভার চালু নেই।';
+      button.disabled = false;
+      button.textContent = 'নতুন রুম তৈরি করো';
+    }
+  }
+
+  async function joinOnlineRoom() {
+    const code = $('roomCodeInput').value.trim().toUpperCase();
+    const name = $('roomPlayerName').value.trim();
+    const button = $('joinRoom');
+    if (code.length !== 6) { $('roomError').textContent = '৬ অক্ষরের রুম কোড লিখো।'; return; }
+    button.disabled = true;
+    button.textContent = 'রুমে যোগ হচ্ছে…';
+    try {
+      const response = await window.fetch(`/api/rooms/${encodeURIComponent(code)}/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'রুমে যোগ দেওয়া যায়নি');
+      hideModal(true);
+      attachOnlineSession(result);
+    } catch (error) {
+      $('roomError').textContent = error.message || 'অনলাইন সার্ভারের সাথে সংযোগ করা যায়নি।';
+      button.disabled = false;
+      button.textContent = 'বন্ধুর রুমে যোগ দাও';
+    }
+  }
+
+  function leaveOnlineRoom() {
+    if (onlineSession?.events) onlineSession.events.close();
+    onlineSession = null;
+    onlineActionPending = false;
+    try { window.localStorage.removeItem('unoNoMercyRoom'); } catch (_) { /* Ignore unavailable storage. */ }
+    el.roomStatus.innerHTML = '<i></i> অফলাইন গেম';
+    el.gameMode.textContent = 'একজন খেলোয়াড় · ৩ জন প্রতিদ্বন্দ্বী';
+    $('newGameBtn').disabled = false;
+    $('onlineBtn').setAttribute('aria-label', 'বন্ধুর সঙ্গে অনলাইনে খেলুন');
+    startGame();
+  }
+
+  function restoreOnlineRoom() {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem('unoNoMercyRoom') || 'null');
+      if (saved && /^[A-F0-9]{6}$/.test(saved.roomId) && saved.token) {
+        attachOnlineSession(saved);
+        return true;
+      }
+    } catch (_) { /* Start an offline game when reconnect details are unavailable. */ }
+    return false;
   }
 
   function render() {
@@ -322,18 +648,22 @@
     el.count.textContent = human.hand.length.toLocaleString('bn-BD');
     el.playerCount.textContent = `${human.hand.length.toLocaleString('bn-BD')}টি কার্ড`;
     el.direction.textContent = engine.direction === 1 ? '↻' : '↺';
-    el.turn.textContent = engine.phase === 'roulette-color' ? `${engine.players[engine.current].name}-এর কালার রুলেট` : `${engine.players[engine.current].name}-এর পালা`;
-    el.youTurn.textContent = humanTurn ? 'তোমার পালা' : (engine.current === 0 ? 'রং বেছে নাও' : 'অপেক্ষা');
+    el.turn.textContent = onlineSession?.status === 'waiting'
+      ? `রুম ${onlineSession.roomId} · বন্ধুর অপেক্ষা`
+      : engine.phase === 'roulette-color' ? `${engine.players[engine.current].name}-এর কালার রুলেট` : `${engine.players[engine.current].name}-এর পালা`;
+    el.youTurn.textContent = onlineSession?.status === 'waiting' ? 'বন্ধু আসছে' : humanTurn ? 'তোমার পালা' : (engine.current === 0 ? 'রং বেছে নাও' : 'অপেক্ষা');
     el.indicator.classList.toggle('active', engine.current === 0 && engine.phase !== 'over');
     document.querySelector('.player-badge').classList.toggle('player-current', engine.current === 0 && engine.phase !== 'over');
     el.drawText.textContent = engine.pending ? `${engine.pending.toLocaleString('bn-BD')}টি তুলো` : 'কার্ড তুলো';
     el.drawBtn.disabled = !humanTurn || (engine.pending === 0 && playable);
     el.deck.disabled = el.drawBtn.disabled;
     el.sortBtn.disabled = engine.phase === 'over';
-    el.unoBtn.disabled = engine.unoPending !== 0;
+    el.unoBtn.disabled = engine.unoPending !== 0 || onlineActionPending || (onlineSession && onlineSession.status !== 'started');
     el.unoBtn.setAttribute('aria-label', engine.unoPending === 0 ? 'UNO বলো' : 'UNO এখন বলা যাবে না');
-    el.hint.textContent = engine.phase === 'roulette-color'
-      ? 'প্রতিপক্ষ রং বেছে ড্র করছে'
+    el.hint.textContent = onlineSession?.status === 'waiting'
+      ? `বন্ধুকে রুম কোড ${onlineSession.roomId} পাঠাও`
+      : engine.phase === 'roulette-color'
+      ? (engine.current === 0 ? 'একটি রং বেছে নাও' : 'প্রতিপক্ষ রং বেছে ড্র করছে')
       : engine.pending
         ? `ড্র জমেছে +${engine.pending} — সমান বা বড় ড্র কার্ড খেলো, অথবা তুলে নাও`
         : engine.mustPlayCardId
@@ -348,8 +678,10 @@
     } else {
       el.toast.hidden = true;
     }
-    if (engine.phase === 'roulette-color') {
-      setStatus('কালার রুলেট!', 'পরের খেলোয়াড় একটি রং বলবে এবং সেই রং না পাওয়া পর্যন্ত তুলবে');
+    if (onlineSession?.status === 'waiting') {
+      setStatus('বন্ধুর অপেক্ষায়…', `রুম কোড ${onlineSession.roomId} শেয়ার করো`);
+    } else if (engine.phase === 'roulette-color') {
+      setStatus(engine.current === 0 ? 'কালার রুলেট!' : 'কালার রুলেট চলছে…', engine.current === 0 ? 'একটি রং বেছে নাও' : 'পরের খেলোয়াড় রং বেছে ড্র করছে');
     } else if (engine.pending) {
       setStatus(humanTurn ? `${engine.pending}টি ড্র জমেছে` : 'ড্র কার্ড জমছে…', 'সমান বা বেশি মানের ড্র কার্ড দিয়ে ঠেকাও');
     } else if (humanTurn) {
@@ -391,7 +723,14 @@
       `<button class="choice-button" data-color="${color}"><span class="choice-avatar" style="background:var(${COLOR_VARS[color]})"></span>${COLOR_NAMES[color]}</button>`
     ).join('')}</div>`, { locked: true });
     el.content.querySelectorAll('[data-color]').forEach(button => {
-      button.addEventListener('click', () => {
+      button.addEventListener('click', async () => {
+        if (onlineSession) {
+          const values = roulette
+            ? { color: button.dataset.color }
+            : { cardId, options: { color: button.dataset.color }, soundValue: engine.players[0].hand.find(card => card.id === cardId)?.value };
+          if (await sendOnlineAction(roulette ? 'roulette' : 'play', values)) hideModal(true);
+          return;
+        }
         const flight = roulette ? null : captureCardFlight(engine.players[0].hand.find(card => card.id === cardId), 0);
         const result = roulette
           ? engine.chooseRouletteColor(button.dataset.color, 0)
@@ -401,7 +740,8 @@
           return;
         }
         hideModal(true);
-        beep(610);
+        if (roulette) cardSound('draw');
+        else cardSound('play', result.event?.card?.value);
         afterAction(roulette ? `কালার রুলেটে ${result.drawn}টি কার্ড তুলেছো` : 'কার্ড খেলেছো', flight);
       });
     });
@@ -413,16 +753,21 @@
       `<button class="choice-button" data-player="${player.id}"><span class="choice-avatar bot-${player.id}">${player.short}</span>${player.name} · ${player.hand.length}টি</button>`
     ).join('')}</div>`, { locked: true });
     el.content.querySelectorAll('[data-player]').forEach(button => {
-      button.addEventListener('click', () => {
+      button.addEventListener('click', async () => {
+        const targetSeat = Number(button.dataset.player);
+        if (onlineSession) {
+          if (await sendOnlineAction('play', { cardId, options: { swapWith: onlineSeat(targetSeat) }, soundValue: '7' })) hideModal(true);
+          return;
+        }
         const flight = captureCardFlight(engine.players[0].hand.find(card => card.id === cardId), 0);
-        const result = engine.playCard(cardId, { swapWith: Number(button.dataset.player) });
+        const result = engine.playCard(cardId, { swapWith: targetSeat });
         if (!result.ok) {
           showToast('এই খেলোয়াড়ের সঙ্গে হাত বদলানো যাচ্ছে না');
           return;
         }
         hideModal(true);
-        beep(530);
-        afterAction(`${engine.players[0].name} ${engine.players[Number(button.dataset.player)].name}-এর সঙ্গে হাত বদলেছে`, flight);
+        cardSound('play', '7');
+        afterAction(`${engine.players[0].name} ${engine.players[targetSeat].name}-এর সঙ্গে হাত বদলেছে`, flight);
       });
     });
   }
@@ -446,13 +791,17 @@
       openColorChoice(cardId);
       return;
     }
+    if (onlineSession) {
+      sendOnlineAction('play', { cardId, options: {}, soundValue: card.value });
+      return;
+    }
     const flight = captureCardFlight(card, 0);
     const result = engine.playCard(cardId);
     if (!result.ok) {
       showToast(result.error === 'must-call-uno' ? 'আগে UNO বলো!' : 'এই কার্ডটি এখন খেলা যাবে না');
       return;
     }
-    beep(490);
+    cardSound('play', card.value);
     afterAction(eventMessage(result.event), flight);
   }
 
@@ -467,11 +816,15 @@
 
   function drawAction() {
     if (!isHumanTurn() || engine.phase !== 'turn') return;
+    if (onlineSession) {
+      sendOnlineAction('draw');
+      return;
+    }
     let result;
     if (engine.pending) {
       result = engine.drawPenalty(0);
       if (result.ok) {
-        beep(280, 0.12);
+        cardSound('draw');
         afterAction(`${result.drawn}টি কার্ড তুলেছো`);
       } else if (result.error === 'must-call-uno') {
         showToast('আগে UNO বলো!');
@@ -483,7 +836,7 @@
       showToast(result.error === 'must-call-uno' ? 'আগে UNO বলো!' : result.error === 'playable-card-in-hand' ? 'তোমার হাতে খেলার মতো কার্ড আছে' : 'এখন কার্ড তোলা যাচ্ছে না');
       return;
     }
-    beep(300, 0.09);
+    cardSound('draw');
     if (result.playableCard) {
       const amount = engine.drawPower(result.playableCard);
       afterAction(result.playableCard.color === 'wild' ? `+${amount} পেয়েছো—রং বেছে খেলো` : `+${amount} পেয়েছো—এখন খেলো`);
@@ -519,10 +872,14 @@
     }
     const flight = captureCardFlight(card, player.id);
     const result = engine.playCard(card.id, options);
-    if (result.ok) afterAction(`${player.name} চাল দিয়েছে`, flight);
+    if (result.ok) {
+      cardSound('play', card.value);
+      afterAction(`${player.name} চাল দিয়েছে`, flight);
+    }
   }
 
   function scheduleTurn(delay = 350) {
+    if (onlineSession) return;
     window.clearTimeout(botTimer);
     if (engine.winner || engine.phase === 'over') {
       showEndGame();
@@ -611,15 +968,21 @@
   function showEndGame() {
     const winner = engine.winner === null ? null : engine.players[engine.winner];
     const didWin = winner && winner.id === 0;
-    showModal(`<h2 class="end-title">${didWin ? 'তুমি জিতেছো!' : winner ? `${winner.name} জিতেছে!` : 'গেম শেষ'}</h2><p>${didWin ? 'দারুণ চাল! প্রতিপক্ষদের হারিয়ে দিয়েছো।' : winner ? `${winner.name} সবার শেষে টিকে গেছে।` : 'সব খেলোয়াড় বাদ পড়েছে।'}<br><span class="muted">আরেক রাউন্ড খেলবে?</span></p><button class="modal-action" id="againBtn">আবার খেলি</button>`, { locked: false });
-    $('againBtn').addEventListener('click', startGame);
+    const actionLabel = onlineSession ? 'রুম ছেড়ে বের হও' : 'আবার খেলি';
+    const nextText = onlineSession ? 'নতুন ম্যাচের জন্য নতুন রুম তৈরি করো।' : 'আরেক রাউন্ড খেলবে?';
+    showModal(`<h2 class="end-title">${didWin ? 'তুমি জিতেছো!' : winner ? `${winner.name} জিতেছে!` : 'গেম শেষ'}</h2><p>${didWin ? 'দারুণ চাল! প্রতিপক্ষদের হারিয়ে দিয়েছো।' : winner ? `${winner.name} সবার শেষে টিকে গেছে।` : 'সব খেলোয়াড় বাদ পড়েছে।'}<br><span class="muted">${nextText}</span></p><button class="modal-action" id="againBtn">${actionLabel}</button>`, { locked: false });
+    $('againBtn').addEventListener('click', onlineSession ? leaveOnlineRoom : startGame);
   }
 
   function startGame() {
     window.clearTimeout(botTimer);
     hideModal(true);
     engine.newGame();
+    opponentRenderSignature = null;
+    el.hand.replaceChildren();
+    el.discard.replaceChildren();
     render();
+    animateOpeningDeal();
     setStatus('একটি কার্ড বেছে নাও', 'রং, সংখ্যা বা চিহ্ন মিলিয়ে খেলো');
     showToast('গেম শুরু! তোমার চাল—');
   }
@@ -638,6 +1001,7 @@
 
   $('drawBtn').addEventListener('click', drawAction);
   el.deck.addEventListener('click', drawAction);
+  $('onlineBtn').addEventListener('click', openOnlineMenu);
   el.sortBtn.addEventListener('click', sortHand);
   $('newGameBtn').addEventListener('click', () => {
     if (window.confirm('নতুন গেম শুরু করবে? বর্তমান গেম হারিয়ে যাবে।')) startGame();
@@ -655,6 +1019,10 @@
     beep(600);
   });
   el.unoBtn.addEventListener('click', () => {
+    if (onlineSession) {
+      sendOnlineAction('uno');
+      return;
+    }
     if (engine.callUno(0)) {
       window.clearTimeout(botTimer);
       render();
@@ -685,5 +1053,5 @@
     }
   });
 
-  startGame();
+  if (!restoreOnlineRoom()) startGame();
 })();
