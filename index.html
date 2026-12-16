@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#0b211b">
   <title>NO MERCY — কার্ড নাইট</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="polish.css">
 </head>
 <body>
   <main class="game-shell">
@@ -37,13 +38,15 @@
       <div class="control-buttons"><button class="secondary-button" id="sortBtn">⇅ <span>গোছাও</span></button><button class="draw-button" id="drawBtn"><span class="draw-icon">＋</span><span id="drawButtonText">কার্ড তুলো</span></button><button class="uno-button" id="unoBtn">UNO!</button></div>
     </section>
 
-    <section class="hand-panel"><div class="hand-heading"><span>তোমার হাত <b id="handCount">৭</b></span><span class="hand-hint" id="handHint">কার্ডে চাপ দিয়ে খেলো</span></div><div class="hand-scroll" id="playerHand" aria-label="তোমার কার্ড"></div></section>
+    <section class="hand-panel"><div class="hand-heading"><span>তোমার হাত <b id="handCount">৭</b></span><span class="hand-hint" id="handHint">চাপো বা কার্ড টেনে খেলো</span></div><div class="hand-scroll" id="playerHand" aria-label="তোমার কার্ড"></div></section>
     <footer class="footer-note"><span id="gameModeText">একজন খেলোয়াড় · ৩ জন প্রতিদ্বন্দ্বী</span><span><b>২৫+</b> কার্ড হলে বাদ</span><button id="newGameBtn">নতুন গেম ↻</button></footer>
   </main>
 
   <div class="overlay" id="modal" hidden><div class="modal-card" role="dialog" aria-modal="true"><button class="modal-close" id="modalClose" aria-label="বন্ধ করুন">×</button><div id="modalContent"></div></div></div>
   <div class="live-message" id="liveMessage" aria-live="polite"></div>
   <script src="game-engine.js"></script>
+  <script src="online-api.js"></script>
+  <script src="card-physics.js"></script>
   <script src="game.js"></script>
 </body>
 </html>

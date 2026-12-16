@@ -29,8 +29,11 @@
   let onlineSession = null;
   let onlineActionPending = false;
   let onlineReconnectNoticeShown = false;
+  let draggedCard = null;
+  let suppressedCardClick = null;
   const deviceInfo = window.navigator || {};
   const lowPowerMode = Boolean(deviceInfo.connection?.saveData || (deviceInfo.hardwareConcurrency > 0 && deviceInfo.hardwareConcurrency <= 4) || (deviceInfo.deviceMemory > 0 && deviceInfo.deviceMemory <= 4));
+  if (lowPowerMode) document.documentElement.classList.add('low-power-mode');
 
   function showToast(text, duration = 2200) {
     el.message.textContent = text;
@@ -72,7 +75,7 @@
       const context = getAudioContext();
       if (!context) return;
       const now = context.currentTime;
-      const noiseLength = kind === 'draw' ? 0.11 : 0.075;
+      const noiseLength = kind === 'draw' ? 0.11 : kind === 'land' ? 0.045 : 0.075;
       const buffer = context.createBuffer(1, Math.floor(context.sampleRate * noiseLength), context.sampleRate);
       const data = buffer.getChannelData(0);
       for (let index = 0; index < data.length; index += 1) {
@@ -84,9 +87,9 @@
       const noiseGain = context.createGain();
       noise.buffer = buffer;
       filter.type = 'bandpass';
-      filter.frequency.value = kind === 'draw' ? 1250 : 1900;
+      filter.frequency.value = kind === 'draw' ? 1250 : kind === 'land' ? 2400 : 1900;
       filter.Q.value = 0.7;
-      noiseGain.gain.setValueAtTime(kind === 'draw' ? 0.035 : 0.027, now);
+      noiseGain.gain.setValueAtTime(kind === 'draw' ? 0.035 : kind === 'land' ? 0.013 : 0.027, now);
       noiseGain.gain.exponentialRampToValueAtTime(0.001, now + noiseLength);
       noise.connect(filter);
       filter.connect(noiseGain);
@@ -193,9 +196,80 @@
       node.append(chip);
     }
     if (!small) {
-      node.addEventListener('click', () => playHumanCard(card.id));
+      node.addEventListener('click', event => {
+        if (suppressedCardClick?.id === card.id && window.performance.now() < suppressedCardClick.until) {
+          suppressedCardClick = null;
+          event.preventDefault();
+          return;
+        }
+        playHumanCard(card.id);
+      });
+      node.addEventListener('pointerdown', event => beginCardDrag(event, node, card.id));
+      node.addEventListener('pointermove', event => moveCardDrag(event, node));
+      node.addEventListener('pointerup', event => finishCardDrag(event, node, false));
+      node.addEventListener('pointercancel', event => finishCardDrag(event, node, true));
+      node.addEventListener('lostpointercapture', event => finishCardDrag(event, node, true));
     }
     return node;
+  }
+
+  function beginCardDrag(event, node, cardId) {
+    if (event.button !== 0 || !event.isPrimary || !node.classList.contains('playable') || draggedCard) return;
+    draggedCard = { id: cardId, node, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, active: false };
+  }
+
+  function moveCardDrag(event, node) {
+    const drag = draggedCard;
+    if (!drag || drag.node !== node || drag.pointerId !== event.pointerId) return;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    const dx = drag.x - drag.startX;
+    const dy = drag.y - drag.startY;
+    if (!drag.active && dy < -15 && -dy > Math.abs(dx) * .55) {
+      drag.active = true;
+      node.classList.add('card-dragging');
+      try { node.setPointerCapture(event.pointerId); } catch (_) { /* Capture is a progressive enhancement. */ }
+    }
+    if (!drag.active) return;
+    event.preventDefault();
+    const tilt = Math.max(-12, Math.min(12, dx * .075));
+    node.style.transform = `translate3d(${dx}px,${dy}px,0) rotate(${tilt}deg) scale(1.045)`;
+    node.style.zIndex = '20';
+  }
+
+  function finishCardDrag(event, node, cancelled) {
+    const drag = draggedCard;
+    if (!drag || drag.node !== node || (event.pointerId !== undefined && drag.pointerId !== event.pointerId)) return;
+    draggedCard = null;
+    if (!drag.active) {
+      const dx = drag.x - drag.startX;
+      const dy = drag.y - drag.startY;
+      if (!cancelled && dx * dx + dy * dy > 144) {
+        suppressedCardClick = { id: drag.id, until: window.performance.now() + 350 };
+        window.setTimeout(() => { if (suppressedCardClick?.id === drag.id) suppressedCardClick = null; }, 400);
+      }
+      return;
+    }
+    event.preventDefault?.();
+    const pile = el.discard.getBoundingClientRect();
+    const releasedOnPile = drag.x >= pile.left - 38 && drag.x <= pile.right + 38 && drag.y >= pile.top - 42 && drag.y <= pile.bottom + 42;
+    const played = !cancelled && (drag.startY - drag.y > 68 || releasedOnPile);
+    if (played) {
+      suppressedCardClick = { id: drag.id, until: window.performance.now() + 500 };
+      playHumanCard(drag.id);
+      window.setTimeout(() => { if (suppressedCardClick?.id === drag.id) suppressedCardClick = null; }, 550);
+    }
+    const settle = () => {
+      node.classList.remove('card-dragging');
+      node.style.transform = '';
+      node.style.zIndex = '';
+    };
+    if (played) window.requestAnimationFrame(settle);
+    else {
+      node.style.transform = '';
+      node.style.zIndex = '';
+      node.classList.remove('card-dragging');
+    }
   }
 
   function renderOpponents() {
@@ -220,12 +294,17 @@
       count.textContent = player.eliminated ? 'বাদ পড়েছে' : `${player.hand.length}টি কার্ড`;
       meta.append(name, count);
       seat.append(avatar, meta);
-      if (!player.eliminated && player.hand.length <= 5) {
+      if (!player.eliminated && player.hand.length > 0) {
         const backs = document.createElement('span');
         backs.className = 'mini-card-row';
-        for (let card = 0; card < player.hand.length; card += 1) {
+        backs.setAttribute('aria-hidden', 'true');
+        const visibleBacks = Math.min(player.hand.length, 5);
+        for (let card = 0; card < visibleBacks; card += 1) {
           const back = document.createElement('i');
           back.className = 'mini-back';
+          const fanOffset = card - (visibleBacks - 1) / 2;
+          back.style.setProperty('--fan-tilt', `${fanOffset * 4}deg`);
+          back.style.setProperty('--fan-lift', `${-Math.abs(fanOffset)}px`);
           backs.append(back);
         }
         seat.append(backs);
@@ -335,57 +414,65 @@
   }
 
   function animateCardFlight(flight) {
-    if (!flight || lowPowerMode || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false;
+    if (!flight || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !window.CardPhysics) return false;
     const target = el.discard.querySelector('.card:last-child');
     if (!target) return false;
     const from = flight.from;
     const to = target.getBoundingClientRect();
     if (!to.width || !to.height) return false;
     const node = flight.node;
-    node.classList.remove('playable');
+    const startAngle = Number.parseFloat(node.style.getPropertyValue('--tilt')) || 0;
+    const stackAngle = [-5, 1, 4][Math.min(2, el.discard.children.length - 1)] || 1;
+    const model = window.CardPhysics.createFlight({
+      from: { x: from.left, y: from.top },
+      to: { x: to.left, y: to.top },
+      duration: lowPowerMode ? 0.44 : 0.52,
+      arc: Math.min(94, Math.max(42, Math.abs(to.left - from.left) * .16)),
+      drift: Math.max(-8, Math.min(8, (to.left - from.left) * .025)),
+      angle: startAngle,
+      landingAngle: stackAngle,
+      spin: Math.max(-9, Math.min(9, (to.left - from.left) * .025))
+    });
+    node.classList.remove('playable', 'card-dragging');
     node.classList.add('card-flight');
     Object.assign(node.style, {
       position: 'fixed', left: `${from.left}px`, top: `${from.top}px`,
       width: `${from.width}px`, height: `${from.height}px`, margin: '0',
-      transform: 'none', transformOrigin: 'top left', transition: 'none',
-      zIndex: '10000', pointerEvents: 'none'
+      transform: `translate3d(0,0,0) rotate(${startAngle}deg)`, transformOrigin: 'center center',
+      transition: 'none', zIndex: '10000', pointerEvents: 'none', willChange: 'transform'
     });
     document.body.append(node);
     target.style.visibility = 'hidden';
-    void node.offsetWidth;
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      const dx = to.left - from.left;
-      const dy = to.top - from.top;
-      const sx = to.width / from.width;
-      const sy = to.height / from.height;
-      const arc = Math.min(110, Math.max(38, Math.abs(dx) * 0.18));
-      const spin = Math.max(-16, Math.min(16, dx * 0.045));
-      if (typeof node.animate === 'function') {
-        const animation = node.animate([
-          { offset: 0, opacity: 1, transform: 'translate3d(0,0,0) rotate(-4deg) rotateX(0deg) scale(1)' },
-          { offset: .42, opacity: 1, transform: `translate3d(${dx * .42}px, ${dy * .42 - arc}px, 0) rotate(${spin * .6}deg) rotateX(18deg) scale(${1 + (sx - 1) * .42}, ${1 + (sy - 1) * .42})` },
-          { offset: .83, opacity: 1, transform: `translate3d(${dx * .84}px, ${dy * .84 - 7}px, 0) rotate(${spin}deg) rotateX(-5deg) scale(${1 + (sx - 1) * .84}, ${1 + (sy - 1) * .84})` },
-          { offset: .94, opacity: 1, transform: `translate3d(${dx}px, ${dy + 3}px, 0) rotate(${spin + 2}deg) scale(${sx * 1.025}, ${sy * 1.025})` },
-          { offset: 1, opacity: .98, transform: `translate3d(${dx}px, ${dy}px, 0) rotate(1deg) scale(${sx}, ${sy})` }
-        ], { duration: 470, easing: 'cubic-bezier(.2,.72,.24,1)', fill: 'forwards' });
-        animation.onfinish = () => {
-          target.style.visibility = '';
-          node.remove();
-        };
-      } else {
-        target.style.visibility = '';
-        node.remove();
-      }
-    }));
-    window.setTimeout(() => {
+
+    let landed = false;
+    let frame = 0;
+    let safetyTimer = 0;
+    const startTime = window.performance.now();
+    const cleanup = () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      window.clearTimeout(safetyTimer);
       target.style.visibility = '';
       node.remove();
-    }, 560);
+    };
+    const tick = now => {
+      const point = model.sample((now - startTime) / 1000);
+      const dx = point.x - from.left;
+      const dy = point.y - from.top;
+      node.style.transform = `perspective(820px) translate3d(${dx.toFixed(2)}px,${dy.toFixed(2)}px,0) rotate(${point.angle.toFixed(2)}deg) rotateX(${point.tilt.toFixed(2)}deg) scale(${point.scale.toFixed(3)})`;
+      if (!landed && now - startTime >= model.duration * 1000) {
+        landed = true;
+        cardSound('land');
+      }
+      if (point.done) cleanup();
+      else frame = window.requestAnimationFrame(tick);
+    };
+    frame = window.requestAnimationFrame(tick);
+    safetyTimer = window.setTimeout(cleanup, model.total * 1000 + 1200);
     return true;
   }
 
   function animateOpeningDeal() {
-    if (lowPowerMode || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || typeof el.deck.animate !== 'function') return;
+    if (lowPowerMode || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !window.CardPhysics || typeof window.requestAnimationFrame !== 'function') return;
     const source = el.deck.getBoundingClientRect();
     if (!source.width || !source.height) return;
     [...el.hand.querySelectorAll('.card')].forEach((target, index) => {
@@ -397,30 +484,51 @@
       cardBack.disabled = true;
       cardBack.tabIndex = -1;
       cardBack.setAttribute('aria-hidden', 'true');
+      const startX = source.left - (index % 2) * 2;
+      const startY = source.top - (index % 2) * 2;
       Object.assign(cardBack.style, {
-        position: 'fixed', left: `${source.left}px`, top: `${source.top}px`,
+        position: 'fixed', left: `${startX}px`, top: `${startY}px`,
         width: `${source.width}px`, height: `${source.height}px`, margin: '0',
-        transformOrigin: 'top left', zIndex: '10001', pointerEvents: 'none'
+        transform: 'translate3d(0,0,0) rotate(-6deg)', transformOrigin: 'center center',
+        zIndex: String(10001 + index), pointerEvents: 'none', willChange: 'transform'
       });
       target.style.visibility = 'hidden';
       document.body.append(cardBack);
-      const dx = destination.left - source.left;
-      const dy = destination.top - source.top;
-      const arc = Math.min(72, 26 + Math.abs(dx) * .13);
-      const animation = cardBack.animate([
-        { offset: 0, opacity: 1, transform: 'translate3d(0,0,0) rotate(-6deg) rotateX(0deg) scale(1)' },
-        { offset: .55, opacity: 1, transform: `translate3d(${dx * .48}px, ${dy * .48 - arc}px, 0) rotate(9deg) rotateX(18deg) scale(1.06)` },
-        { offset: .9, opacity: 1, transform: `translate3d(${dx}px, ${dy + 5}px, 0) rotate(-2deg) rotateX(-6deg) scale(.98)` },
-        { offset: 1, opacity: 1, transform: `translate3d(${dx}px, ${dy}px, 0) rotate(0deg) rotateX(0deg) scale(1)` }
-      ], { duration: 390, delay: index * 48, easing: 'cubic-bezier(.2,.72,.24,1)', fill: 'forwards' });
-      animation.onfinish = () => {
+      const tilt = Number.parseFloat(target.style.getPropertyValue('--tilt')) || 0;
+      const model = window.CardPhysics.createFlight({
+        from: { x: startX, y: startY },
+        to: { x: destination.left, y: destination.top },
+        duration: .48,
+        settle: .25,
+        arc: Math.min(86, Math.max(38, Math.abs(destination.left - startX) * .12)),
+        drift: (index - 3) * 1.15,
+        angle: -6,
+        landingAngle: tilt,
+        spin: (index - 3) * 1.2
+      });
+      const delay = index * 42;
+      let frame = 0;
+      let safetyTimer = 0;
+      const cleanup = () => {
+        if (frame) window.cancelAnimationFrame(frame);
+        window.clearTimeout(safetyTimer);
         target.style.visibility = '';
         cardBack.remove();
       };
-      window.setTimeout(() => {
-        target.style.visibility = '';
-        cardBack.remove();
-      }, 470 + index * 48);
+      const launch = () => {
+        if (!cardBack.isConnected) return;
+        cardSound('draw');
+        const started = window.performance.now();
+        const tick = now => {
+          const point = model.sample((now - started) / 1000);
+          cardBack.style.transform = `perspective(820px) translate3d(${(point.x - startX).toFixed(2)}px,${(point.y - startY).toFixed(2)}px,0) rotate(${point.angle.toFixed(2)}deg) rotateX(${point.tilt.toFixed(2)}deg) scale(${point.scale.toFixed(3)})`;
+          if (point.done) cleanup();
+          else frame = window.requestAnimationFrame(tick);
+        };
+        frame = window.requestAnimationFrame(tick);
+      };
+      window.setTimeout(launch, delay);
+      safetyTimer = window.setTimeout(cleanup, delay + model.total * 1000 + 1200);
     });
   }
 
@@ -501,7 +609,11 @@
     onlineSession = { ...session, events: null, status: null, eventKey: null };
     try { window.localStorage.setItem('unoNoMercyRoom', JSON.stringify({ roomId: session.roomId, token: session.token, seat: session.seat })); } catch (_) { /* Reconnect is optional. */ }
     if (!window.EventSource) {
-      showToast('এই ব্রাউজারে অনলাইন রুম চালানো যাচ্ছে না');
+      onlineSession = null;
+      try { window.localStorage.removeItem('unoNoMercyRoom'); } catch (_) { /* Storage is optional. */ }
+      el.roomStatus.innerHTML = '<i></i> অফলাইন গেম';
+      $('newGameBtn').disabled = false;
+      showToast('এই ব্রাউজারে live room connection নেই; offline গেম চলবে।');
       return;
     }
     const events = new window.EventSource(`/api/rooms/${encodeURIComponent(session.roomId)}/events?token=${encodeURIComponent(session.token)}`);
@@ -531,8 +643,7 @@
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ token: onlineSession.token, action, ...payload })
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'চালটি দেওয়া যায়নি');
+      const result = await window.GameApi.readResponse(response);
       if (result.state) applyOnlineSnapshot(result.state);
       if (action === 'play') cardSound('play', soundValue || '');
       if (action === 'draw') cardSound('draw');
@@ -541,7 +652,7 @@
     } catch (error) {
       onlineActionPending = false;
       render();
-      showToast(error.message || 'সার্ভারের সাথে সংযোগ করা যায়নি');
+      showToast(window.GameApi.friendlyError(error));
       return false;
     }
   }
@@ -569,7 +680,7 @@
       $('leaveRoom').addEventListener('click', leaveOnlineRoom);
       return;
     }
-    showModal(`<div class="room-invite"><span class="room-kicker">ONLINE MULTIPLAYER</span><h2>বন্ধুর সাথে খেলো</h2><p>একজন রুম তৈরি করো, বন্ধু কোড দিয়ে যোগ দিক। দুজন মানুষ আর ২টি বট মিলে খেলবে।</p><label class="room-field">তোমার নাম<input id="roomPlayerName" maxlength="18" value="খেলোয়াড়" autocomplete="nickname"></label><button class="modal-action room-create" id="createRoom">নতুন রুম তৈরি করো</button><div class="room-divider"><span>অথবা রুমে যোগ দাও</span></div><label class="room-field">রুম কোড<input id="roomCodeInput" maxlength="6" placeholder="যেমন A1B2C3" autocomplete="off" autocapitalize="characters"></label><button class="choice-button room-join" id="joinRoom">বন্ধুর রুমে যোগ দাও</button><p class="room-error" id="roomError" role="status"></p></div>`);
+    showModal(`<div class="room-invite"><span class="room-kicker">ONLINE MULTIPLAYER</span><h2>বন্ধুর সাথে খেলো</h2><p>একজন রুম তৈরি করো, বন্ধু কোড দিয়ে যোগ দিক। দুজন মানুষ আর ২টি বট মিলে খেলবে।</p>${window.GameApi.staticHostingNotice(window.location?.hostname || "")}<label class="room-field">তোমার নাম<input id="roomPlayerName" maxlength="18" value="খেলোয়াড়" autocomplete="nickname"></label><button class="modal-action room-create" id="createRoom">নতুন রুম তৈরি করো</button><div class="room-divider"><span>অথবা রুমে যোগ দাও</span></div><label class="room-field">রুম কোড<input id="roomCodeInput" maxlength="6" placeholder="যেমন A1B2C3" autocomplete="off" autocapitalize="characters"></label><button class="choice-button room-join" id="joinRoom">বন্ধুর রুমে যোগ দাও</button><p class="room-error" id="roomError" role="status"></p></div>`);
     $('createRoom').addEventListener('click', () => createOnlineRoom());
     $('joinRoom').addEventListener('click', () => joinOnlineRoom());
     $('roomCodeInput').addEventListener('input', event => { event.target.value = event.target.value.toUpperCase().replace(/[^A-F0-9]/g, '').slice(0, 6); });
@@ -583,12 +694,11 @@
     button.textContent = 'রুম তৈরি হচ্ছে…';
     try {
       const response = await window.fetch('/api/rooms', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'রুম তৈরি করা যায়নি');
+      const result = await window.GameApi.readResponse(response);
       hideModal(true);
       attachOnlineSession(result);
     } catch (error) {
-      $('roomError').textContent = error.message || 'অনলাইন সার্ভার চালু নেই।';
+      $('roomError').textContent = window.GameApi.friendlyError(error);
       button.disabled = false;
       button.textContent = 'নতুন রুম তৈরি করো';
     }
@@ -603,12 +713,11 @@
     button.textContent = 'রুমে যোগ হচ্ছে…';
     try {
       const response = await window.fetch(`/api/rooms/${encodeURIComponent(code)}/join`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'রুমে যোগ দেওয়া যায়নি');
+      const result = await window.GameApi.readResponse(response);
       hideModal(true);
       attachOnlineSession(result);
     } catch (error) {
-      $('roomError').textContent = error.message || 'অনলাইন সার্ভারের সাথে সংযোগ করা যায়নি।';
+      $('roomError').textContent = window.GameApi.friendlyError(error);
       button.disabled = false;
       button.textContent = 'বন্ধুর রুমে যোগ দাও';
     }
@@ -669,7 +778,7 @@
         : engine.mustPlayCardId
           ? 'তোলা কার্ডটি এখন খেলতেই হবে'
           : humanTurn
-            ? (playable ? 'খেলার মতো কার্ড বেছে নাও' : 'কোনো কার্ড মেলেনি — ড্র পাইল চাপো')
+            ? (playable ? 'চাপো বা কার্ড টেনে খেলো' : 'কোনো কার্ড মেলেনি — ড্র পাইল চাপো')
             : 'প্রতিপক্ষ খেলছে…';
     if (human.hand.length > 8) el.hint.textContent = 'কার্ড দেখতে পাশে টেনে নাও →';
     if (engine.pending) {
