@@ -261,6 +261,27 @@ test('a regular player draw supplies +4, +6, or +10 and forces it to be played',
   }
 });
 
+test('drawn power cards resolve with the proper +4 color and Wild color choice', () => {
+  const redEngine = new NoMercyEngine({ random: () => 0.01 });
+  const redPower = card('blue', '1', 'becomes-draw4');
+  setTable(redEngine, { hands: [[card('blue', '2')], [card('green', '3')], [card('yellow', '4')], [card('blue', '6')]], top: card('red', '5'), deck: [redPower] });
+  const plusFour = redEngine.drawPowerCard(0).playableCard;
+  assert.equal(plusFour.value, 'draw4');
+  assert.equal(plusFour.color, 'red');
+  assert.equal(redEngine.playCard(plusFour.id).ok, true);
+  assert.equal(redEngine.pending, 4);
+
+  const wildEngine = new NoMercyEngine({ random: () => 0.4 });
+  const wildPower = card('yellow', '1', 'becomes-draw6');
+  setTable(wildEngine, { hands: [[card('blue', '2')], [card('green', '3')], [card('yellow', '4')], [card('blue', '6')]], top: card('red', '5'), deck: [wildPower] });
+  const plusSix = wildEngine.drawPowerCard(0).playableCard;
+  assert.equal(plusSix.value, 'draw6');
+  assert.equal(plusSix.color, 'wild');
+  assert.equal(wildEngine.playCard(plusSix.id, { color: 'green' }).ok, true);
+  assert.equal(plusSix.chosenColor, 'green');
+  assert.equal(wildEngine.pending, 6);
+});
+
 test('drawing until playable forces the newly drawn matching card to be played', () => {
   const engine = makeEngine();
   const drawnPlayable = card('red', '4');
