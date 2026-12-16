@@ -26,6 +26,8 @@
   let audioContext = null;
   let modalLocked = false;
   let opponentRenderSignature = null;
+  let handRenderSignature = null;
+  let handLayoutSignature = null;
   let onlineSession = null;
   let onlineActionPending = false;
   let onlineReconnectNoticeShown = false;
@@ -323,8 +325,14 @@
 
   function renderHand() {
     const hand = engine.players[0].hand;
+    const handWidth = el.hand.clientWidth;
+    const visualSignature = `${window.innerWidth}:${handWidth}|${hand.map(card => `${card.id}:${card.color}:${card.value}:${card.chosenColor || ''}:${engine.canPlay(card, 0) ? 1 : 0}`).join('|')}`;
+    if (visualSignature === handRenderSignature) return;
+    handRenderSignature = visualSignature;
+    const layoutSignature = `${window.innerWidth}:${handWidth}|${hand.map(card => card.id).join(',')}`;
+    const layoutChanged = layoutSignature !== handLayoutSignature;
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    const animateLayout = !reducedMotion && !lowPowerMode && window.innerWidth > 760 && hand.length <= 12;
+    const animateLayout = layoutChanged && !reducedMotion && !lowPowerMode && window.innerWidth > 760 && hand.length <= 12;
     const existing = new Map([...el.hand.querySelectorAll('.card')].map(node => [node.dataset.signature, node]));
     const previous = new Map();
     if (animateLayout) existing.forEach((node, signature) => previous.set(signature, node.getBoundingClientRect()));
@@ -360,6 +368,7 @@
     } else {
       el.hand.style.removeProperty('--card-overlap');
     }
+    handLayoutSignature = layoutSignature;
     if (!animateLayout || !existing.size || typeof nodes[0]?.animate !== 'function') return;
     let dealtCount = 0;
     nodes.forEach(node => {
@@ -413,10 +422,22 @@
     return { node, from: rect };
   }
 
+  function physicalFlightKeyframes(model, originX, originY, frames = 36) {
+    return Array.from({ length: frames + 1 }, (_, index) => {
+      const offset = index / frames;
+      const point = model.sample(model.total * offset);
+      return {
+        offset,
+        transform: `perspective(820px) translate3d(${(point.x - originX).toFixed(1)}px,${(point.y - originY).toFixed(1)}px,0) rotate(${point.angle.toFixed(1)}deg) rotateX(${point.tilt.toFixed(1)}deg) scale(${point.scale.toFixed(3)})`,
+        easing: 'linear'
+      };
+    });
+  }
+
   function animateCardFlight(flight) {
     if (!flight || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !window.CardPhysics) return false;
     const target = el.discard.querySelector('.card:last-child');
-    if (!target) return false;
+    if (!target || typeof flight.node.animate !== 'function') return false;
     const from = flight.from;
     const to = target.getBoundingClientRect();
     if (!to.width || !to.height) return false;
@@ -445,34 +466,27 @@
     target.style.visibility = 'hidden';
 
     let landed = false;
-    let frame = 0;
     let safetyTimer = 0;
-    const startTime = window.performance.now();
     const cleanup = () => {
-      if (frame) window.cancelAnimationFrame(frame);
       window.clearTimeout(safetyTimer);
       target.style.visibility = '';
       node.remove();
     };
-    const tick = now => {
-      const point = model.sample((now - startTime) / 1000);
-      const dx = point.x - from.left;
-      const dy = point.y - from.top;
-      node.style.transform = `perspective(820px) translate3d(${dx.toFixed(2)}px,${dy.toFixed(2)}px,0) rotate(${point.angle.toFixed(2)}deg) rotateX(${point.tilt.toFixed(2)}deg) scale(${point.scale.toFixed(3)})`;
-      if (!landed && now - startTime >= model.duration * 1000) {
-        landed = true;
-        cardSound('land');
-      }
-      if (point.done) cleanup();
-      else frame = window.requestAnimationFrame(tick);
+    const animation = node.animate(physicalFlightKeyframes(model, from.left, from.top, lowPowerMode ? 24 : 40), {
+      duration: model.total * 1000,
+      easing: 'linear',
+      fill: 'forwards'
+    });
+    animation.onfinish = () => {
+      if (!landed) { landed = true; cardSound('land'); }
+      cleanup();
     };
-    frame = window.requestAnimationFrame(tick);
     safetyTimer = window.setTimeout(cleanup, model.total * 1000 + 1200);
     return true;
   }
 
   function animateOpeningDeal() {
-    if (lowPowerMode || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !window.CardPhysics || typeof window.requestAnimationFrame !== 'function') return;
+    if (lowPowerMode || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || !window.CardPhysics || typeof el.deck.animate !== 'function') return;
     const source = el.deck.getBoundingClientRect();
     if (!source.width || !source.height) return;
     [...el.hand.querySelectorAll('.card')].forEach((target, index) => {
@@ -507,27 +521,19 @@
         spin: (index - 3) * 1.2
       });
       const delay = index * 42;
-      let frame = 0;
       let safetyTimer = 0;
       const cleanup = () => {
-        if (frame) window.cancelAnimationFrame(frame);
         window.clearTimeout(safetyTimer);
         target.style.visibility = '';
         cardBack.remove();
       };
-      const launch = () => {
-        if (!cardBack.isConnected) return;
-        cardSound('draw');
-        const started = window.performance.now();
-        const tick = now => {
-          const point = model.sample((now - started) / 1000);
-          cardBack.style.transform = `perspective(820px) translate3d(${(point.x - startX).toFixed(2)}px,${(point.y - startY).toFixed(2)}px,0) rotate(${point.angle.toFixed(2)}deg) rotateX(${point.tilt.toFixed(2)}deg) scale(${point.scale.toFixed(3)})`;
-          if (point.done) cleanup();
-          else frame = window.requestAnimationFrame(tick);
-        };
-        frame = window.requestAnimationFrame(tick);
-      };
-      window.setTimeout(launch, delay);
+      const animation = cardBack.animate(physicalFlightKeyframes(model, startX, startY, 28), {
+        duration: model.total * 1000,
+        delay,
+        easing: 'linear',
+        fill: 'forwards'
+      });
+      animation.onfinish = cleanup;
       safetyTimer = window.setTimeout(cleanup, delay + model.total * 1000 + 1200);
     });
   }
@@ -1088,6 +1094,8 @@
     hideModal(true);
     engine.newGame();
     opponentRenderSignature = null;
+    handRenderSignature = null;
+    handLayoutSignature = null;
     el.hand.replaceChildren();
     el.discard.replaceChildren();
     render();
